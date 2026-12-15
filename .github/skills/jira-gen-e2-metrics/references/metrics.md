@@ -8,9 +8,14 @@ Durations are in days (decimals), reported as average and median per cohort.
 - gen-e2: `labels = "AISDLC"`
 - other: `(labels is EMPTY OR labels not in ("AISDLC"))`. Plain `labels != X` would drop issues with no labels.
 
-A cohort is decided by the issue's labels *now*, not at the time of the event.
+A cohort is decided by the issue's labels *now*, with one exception. **Late-labelled** issues got the label only
+after work on them had started (the label-add in the change history is later than the first entry into an In
+Progress status), for example an old ticket relabelled when gen-e2 was rolled out. By default they count as
+**other** (`--late-label other`); `exclude` leaves them out of both cohorts and `count` keeps them as gen-e2.
+Issues created with the label, or labelled before work started, are gen-e2. Late-labelled keys are listed in Notes
+and in the raw data (`meta.late_labelled`). Epics use their own status history for "work started".
 
-**Change history** (metrics 1, 2, 15 and 16) is fetched in two bulk batches per run: stories with
+**Change history** (metrics 1, 2, 15 and 16, and late-label detection) is fetched in two bulk batches per run: stories with
 `status` changes only, and epics with `description` and `attachment` changes only. The BRD/PRD
 lives on the epic, so story-level edits are never counted.
 
@@ -21,7 +26,7 @@ Population: Stories **created** in the period, per cohort. Each story's state is
 - **State.** *Done*: the current status is in the `Done` category (without a category, a resolution date or a status named `Done`). *In Review*: the current status is a Review status (`--review-status`) and the story isn't Done. *Not Done or in Review*: everything else.
 - **Completion.** `% Done = Done / created`; `% Done or in Review = (Done + In Review) / created`.
 - **Creation → Done.** Stories now Done. Value: `resolutiondate` (or `statuscategorychangedate` when no resolution is set) minus `created`.
-- **Creation → Review.** Stories that ever entered a Review status, from their change history. This includes stories now Done, and stories that went back from Review to In Progress. Value: the first entry into a Review status minus `created` (0 if the story was created in Review). Also reported as a % of stories created. This needs REST history; without it, only the counts and Creation → Done are reported.
+- **Creation → Review.** Stories that ever entered a Review status, from their change history. This includes stories now Done, and stories that went back from Review to In Progress. Value: the first entry into a Review status minus `created` (0 if the story was created in Review). Also reported as a % of stories created.
 - **Not Done or in Review.** Count, average, median and oldest age (report time minus `created`), a breakdown by current status, and a per-story list, oldest first.
 
 ## 2. Average time from In Progress to Review and to Done (cycle time)
@@ -40,7 +45,6 @@ Measures:
 - **Active story:** a story that was in an In Progress or Review status (`--in-progress-status`) at any time during the period, or reached Done in the period. Checked against each story's status history, so a story sitting In Progress all month with no edits still counts.
 - **Candidates:** `issuetype = Story AND created < <end> AND (updated >= <start> OR statusCategory = "In Progress")`.
 - **Value:** the epics (parents) of the active stories, split by the **epic's own** `AISDLC` label, with the number of active stories in each. Active stories with no epic are reported separately.
-- **Without REST credentials:** approximate; every candidate counts as active, and Notes says so.
 
 ## 14. % of stories created with gen-e2
 

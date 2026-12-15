@@ -1,6 +1,6 @@
 # Jira & Bitbucket Metrics Skill
 
-A standalone GitHub Copilot skill (`.github/skills/jira-gen-e2-metrics/`) that measures Gen-e2 (AI-SDLC) adoption and delivery metrics from **Jira Cloud** (via `acli` and the Jira REST API) and **Bitbucket Cloud** (read-only commit and story-file checks).
+A standalone GitHub Copilot skill (`.github/skills/jira-gen-e2-metrics/`) that measures Gen-e2 (AI-SDLC) adoption and delivery metrics from **Jira Cloud** (REST API) and **Bitbucket Cloud** (optional commit and story-file checks), as Markdown, JSON or a Singtel-themed HTML dashboard ([sample](.github/skills/jira-gen-e2-metrics/references/sample-report.html)).
 
 All operations are strictly **read-only**—nothing is written to Jira or Bitbucket.
 
@@ -19,15 +19,10 @@ All operations are strictly **read-only**—nothing is written to Jira or Bitbuc
 
 ## Prerequisites
 
-- **Python 3.9+** (standard library only; no `pip install` needed)
-- **Atlassian CLI (`acli`)** installed and authenticated:
-  ```bash
-  brew tap atlassian/homebrew-acli && brew install acli
-  acli jira auth login --web
-  ```
-- **API tokens** stored in a local, git-ignored `.env` file:
-  - `JIRA_TOKEN` — Atlassian API token for Jira REST searches and change history
-  - `BITBUCKET_TOKEN` — Scoped Atlassian API token for Bitbucket Cloud checks
+- **Python 3.9+** (standard library only; no `pip install`, no CLI to install)
+- A git-ignored `.env` file with:
+  - `ATLASSIAN_URL`, `ATLASSIAN_EMAIL`, `JIRA_TOKEN`: Jira Cloud site, account email and API token (classic, scoped, or a service account's)
+  - `BITBUCKET_TOKEN` (optional): scoped Atlassian API token for the Bitbucket checks
 
 ## Quick Start
 
@@ -36,26 +31,29 @@ All operations are strictly **read-only**—nothing is written to Jira or Bitbuc
    cp .env.example .env
    chmod 600 .env
    ```
-2. Edit `.env` locally and set `JIRA_TOKEN` and `BITBUCKET_TOKEN` (plus optional defaults like `ATLASSIAN_PROJECT` or `BITBUCKET_WORKSPACE`).
-3. Verify your setup (never prints secret values):
+2. Edit `.env` locally and set `ATLASSIAN_URL`, `ATLASSIAN_EMAIL`, `JIRA_TOKEN` and optionally `BITBUCKET_TOKEN` (plus optional defaults like `ATLASSIAN_PROJECT` or `BITBUCKET_WORKSPACE`). Values in `.env` override variables exported in your shell.
+3. Test the tokens and project access (never prints secret values):
    ```bash
-   python3 .github/skills/jira-gen-e2-metrics/scripts/gen_e2_metrics.py doctor
+   python3 .github/skills/jira-gen-e2-metrics/scripts/gen_e2_metrics.py doctor --project "MKT, Operations"
    ```
-4. Generate a report (or ask Copilot to run the `jira-gen-e2-metrics` skill):
+4. Generate a report (or ask Copilot to run the `jira-gen-e2-metrics` skill). Projects can be keys or names, as many as you like:
    ```bash
    python3 .github/skills/jira-gen-e2-metrics/scripts/gen_e2_metrics.py report \
-     --project MKT \
+     --project MKT,OPS \
      --month 2026-10 \
-     --out docs/metrics/gen-e2-metrics-2026-10.md
+     --format html \
+     --out docs/metrics/gen-e2-metrics-2026-10.html
    ```
+
+Tickets that only got the `AISDLC` label after work had started (e.g. old tickets relabelled) count as "other" by default; see `--late-label`.
 
 ## Creating `JIRA_TOKEN` and `BITBUCKET_TOKEN`
 
 Both tokens are created in your Atlassian account at **https://id.atlassian.com/manage-profile/security/api-tokens**.
 
 - **`JIRA_TOKEN`**:
-  - Create an API token for Jira Cloud (prefer a **scoped API token** with read-only Jira scopes if available for your site).
-  - The Jira site URL and account email are automatically read from your `acli jira auth status` login (or can be set explicitly via `ATLASSIAN_URL` and `ATLASSIAN_EMAIL`).
+  - A classic API token, or a **scoped API token** (app Jira, `read:jira-work` + `read:jira-user`) for read-only access.
+  - **Service accounts** (admin.atlassian.com > Directory > Service accounts): set `ATLASSIAN_EMAIL` to the account's `...@serviceaccount.atlassian.com` address and give it Browse Projects on each project. Scoped and service-account tokens are sent through `api.atlassian.com` automatically.
 - **`BITBUCKET_TOKEN`**:
   - Choose **Create API token with scopes** -> app **Bitbucket**.
   - Grant **read-only** scopes only:
@@ -103,7 +101,7 @@ Treat both tokens like passwords—anyone with them can read every Jira issue or
 
 ## Running Unit Tests
 
-All tests use mocked `acli` and HTTP responses and make no network calls:
+All tests use mocked Jira, changelog and Bitbucket clients and make no network calls:
 
 ```bash
 python3 -m unittest discover -s .github/skills/jira-gen-e2-metrics/scripts -p "test_*.py"

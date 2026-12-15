@@ -9,7 +9,7 @@ import bitbucket_metrics as bm  # noqa: E402
 import code_metrics as cm  # noqa: E402
 import gen_e2_metrics as g  # noqa: E402
 from test_code_metrics import FakeRest  # noqa: E402
-from test_gen_e2_metrics import GEN, OTHER, FakeAcli, FakeChangelog, issue  # noqa: E402
+from test_gen_e2_metrics import GEN, OTHER, FakeJira, FakeChangelog, issue  # noqa: E402
 
 TZ = timezone(timedelta(hours=8))
 DIFF_TICKS = """diff --git a/docs/stories/01-x.md b/docs/stories/01-x.md
@@ -152,7 +152,7 @@ class RunTest(unittest.TestCase):
         self.t_gen = [issue("CSNPBE-1", "2026-10-12T00:00:00Z", status="In Progress", labels=["AISDLC"]),
                       issue("CSNPBE-2", "2026-10-12T00:00:00Z", status="Review", labels=["AISDLC"])]
         self.t_other = [issue("CSNPBE-3", "2026-10-12T00:00:00Z", status="Done")]
-        self.acli = FakeAcli(routes=[(('issuetype = "Story"', "updated >=", GEN), self.t_gen),
+        self.acli = FakeJira(routes=[(('issuetype = "Story"', "updated >=", GEN), self.t_gen),
                                      (('issuetype = "Story"', "updated >=", OTHER), self.t_other)], counts=[])
         self.bb = FakeBitbucket(
             commits=[bb_commit("c1", "CSNPBE-1 add plan", "Ann"),
@@ -247,7 +247,7 @@ class RunTest(unittest.TestCase):
 
     def test_jira_source_uses_linked_commits_and_repo_url(self):
         tickets = [{**t, "id": str(n)} for n, t in enumerate(self.t_gen + self.t_other, 1)]
-        acli = FakeAcli(routes=[(("updated >=", GEN, cm.HAS_CODE), tickets[:1]),
+        acli = FakeJira(routes=[(("updated >=", GEN, cm.HAS_CODE), tickets[:1]),
                                 (("updated >=", OTHER, cm.HAS_CODE), []),
                                 (('issuetype = "Story"', "updated >=", GEN), tickets[:2]),
                                 (('issuetype = "Story"', "updated >=", OTHER), tickets[2:])], counts=[])

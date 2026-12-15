@@ -1,9 +1,6 @@
 import json
 import os
-import stat
 import sys
-import tempfile
-import textwrap
 import unittest
 from datetime import date
 
@@ -23,7 +20,7 @@ def move(when, frm, to):
     return {"created": when, "items": [{"field": "status", "fromString": frm, "toString": to}]}
 
 
-class FakeAcli:
+class FakeJira:
     def __init__(self, routes, counts):
         self.routes, self.counts, self.seen = routes, counts, []
 
@@ -33,8 +30,6 @@ class FakeAcli:
             if all(n in jql for n in needle):
                 return result
         return []
-
-    search_with_dates = search
 
     def count(self, jql):
         self.seen.append(jql)
@@ -49,10 +44,13 @@ class FakeChangelog:
 
     def __init__(self, data):
         self.data = data
-        self.prefetched = []
+        self.prefetched, self.fetched = [], set()
 
     def prefetch(self, issues):
-        self.prefetched.append([i["key"] for i in issues])
+        new = [i["key"] for i in issues if i["key"] not in self.fetched]  # like the real client's cache
+        if new:
+            self.fetched.update(new)
+            self.prefetched.append(new)
 
     def get(self, key):
         return self.data.get(key, [])
@@ -112,7 +110,7 @@ class MetricsTest(unittest.TestCase):
                        issue("MKT-6", "2026-10-10T00:00:00Z", status="In Progress", labels=["AISDLC"])]
         created_other = [stories_other[0], issue("MKT-7", "2026-10-20T00:00:00Z", status="To Do"),
                          issue("MKT-8", "2026-10-30T00:00:00Z", status="To Do")]
-        self.acli = FakeAcli(
+        self.acli = FakeJira(
             routes=[(("statusCategory = Done", GEN), stories_gen),
                     (("statusCategory = Done", OTHER), stories_other),
                     (('parent in (',), children),
@@ -301,6 +299,7 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(sorted(epics), ["MKT-10", "MKT-20"])
 
     def test_no_history_fetch_for_count_only_metrics(self):
+        self.m.late_label = "count"  # the other policies read gen-e2 stories' label history
         self.m.run(["13", "14"])
         self.assertEqual(self.cl.prefetched, [])
 
@@ -342,6 +341,60 @@ class MetricsTest(unittest.TestCase):
         self.assertIn("### In Progress → Done", md)
         self.assertIn("| 16 | 4 | 25.0% |", md)
         self.assertIn("## JQL used", md)
+
+    def test_html_renders_and_escapes(self):
+        import html_report
+        res = self.m.run(list(g.ALL_METRICS))
+        meta = {"from": "2026-10-01", "to": "2026-10-31", "projects": ["MKT", "<x>"], "label": "AISDLC",
+                "todo_statuses": ["To Do"], "in_progress_statuses": ["In Progress"], "generated": "now"}
+        page = html_report.render(meta, res, ["note <script>"])
+        self.assertTrue(page.startswith("<!doctype html>"))
+        for n in g.ALL_METRICS:
+            self.assertIn(f'id="m{n}"', page)
+        self.assertIn("<svg", page)
+        self.assertNotIn("<script>", page)
+        self.assertIn("&lt;x&gt;", page)
+        self.assertNotIn("http", page.split("<footer>")[0].replace('xmlns="http', ""))  # no external assets
+
+
+class LateLabelTest(unittest.TestCase):
+    """MKT-9 was created in August and worked on from September; AISDLC was only added in October."""
+    def setUp(self):
+        old = issue("MKT-9", "2026-08-01T00:00:00Z", done="2026-10-04T00:00:00Z", labels=["AISDLC"])
+        fresh = issue("MKT-1", "2026-10-01T00:00:00Z", done="2026-10-05T00:00:00Z", labels=["AISDLC"])
+        other = issue("MKT-3", "2026-10-01T00:00:00Z", done="2026-10-11T00:00:00Z")
+        self.jira = FakeJira(routes=[(("statusCategory = Done", GEN), [fresh, old]),
+                                     (("statusCategory = Done", OTHER), [other])], counts=[])
+        labelled = {"created": "2026-10-02T00:00:00Z", "items": [{"field": "labels", "fromString": "legacy",
+                                                                  "toString": "legacy AISDLC"}]}
+        self.cl = FakeChangelog({
+            "MKT-9": [move("2026-09-01T00:00:00Z", "To Do", "In Progress"), labelled,
+                      move("2026-10-04T00:00:00Z", "In Progress", "Done")],
+            "MKT-1": [move("2026-10-03T00:00:00Z", "To Do", "In Progress"), move("2026-10-05T00:00:00Z", "In Progress", "Done")],
+            "MKT-3": [move("2026-10-08T00:00:00Z", "To Do", "In Progress"), move("2026-10-11T00:00:00Z", "In Progress", "Done")],
+        })
+
+    def m2(self, policy):
+        m = metrics(self.jira, self.cl)
+        m.late_label, m.review = policy, []
+        done = m.m2()["done"]
+        return m, done["gen-e2"]["n"], done["other"]["n"]
+
+    def test_default_moves_late_labelled_to_other(self):
+        m, gen, other = self.m2("other")
+        self.assertEqual((gen, other), (1, 2))
+        self.assertEqual(list(m.late), ["MKT-9"])
+        self.assertEqual(m.late["MKT-9"]["started"][:10], "2026-09-01")
+
+    def test_exclude_and_count(self):
+        self.assertEqual(self.m2("exclude")[1:], (1, 1))
+        self.assertEqual(self.m2("count")[1:], (2, 1))
+
+    def test_note_lists_late_issues(self):
+        m = metrics(self.jira, self.cl)
+        m.review = []
+        m.run(["2"])
+        self.assertTrue(any("Late-labelled: 1 issue(s)" in n and "MKT-9" in n for n in m.notes))
 
 
 class BitbucketDefaultTest(unittest.TestCase):
@@ -418,49 +471,10 @@ class StatusMatchingTest(unittest.TestCase):
                         {"name": "Epic", "statuses": [
                             {"name": "In Progress", "statusCategory": {"key": "indeterminate"}}]},
                         {"name": "Bug", "statuses": [{"name": "Triage", "statusCategory": {"key": "new"}}]}]
-        d = g.discover_statuses(Rest(), None, ["MKT"], "Story", "Epic")
+        d = g.discover_statuses(Rest(), ["MKT"], "Story", "Epic")
         self.assertEqual(d["story"], [{"name": "To Do", "category": "new"}])
         self.assertEqual(d["epic"], [{"name": "In Progress", "category": "indeterminate"}])
 
-    def test_discover_via_acli_when_no_rest(self):
-        class Rest:
-            available = False
-
-        class A:
-            def run(self, *args):
-                return json.dumps([{"key": "MKT-1", "fields": {"status": {
-                    "name": "Ready", "statusCategory": {"key": "new"}}}}])
-        d = g.discover_statuses(Rest(), A(), ["MKT"], "Story", "Epic")
-        self.assertIn("acli", d["source"])
-        self.assertEqual(g.suggest_statuses(d)["todo_status"], ["Ready"])
-
-
-class AcliSubprocessTest(unittest.TestCase):
-    def test_search_and_count_via_fake_binary(self):
-        script = textwrap.dedent("""\
-            #!/usr/bin/env python3
-            import json, sys
-            a = sys.argv[1:]
-            if "--count" in a:
-                print("Number of work items: 7")
-            else:
-                print(json.dumps([{"key": "MKT-1", "fields": {"created": "2026-10-01T00:00:00.000+0800"}}]))
-            """)
-        with tempfile.TemporaryDirectory() as d:
-            exe = os.path.join(d, "acli")
-            with open(exe, "w") as f:
-                f.write(script)
-            os.chmod(exe, os.stat(exe).st_mode | stat.S_IEXEC)
-            a = g.Acli(exe)
-            self.assertEqual(a.count("project = MKT"), 7)
-            self.assertEqual(a.search("project = MKT")[0]["key"], "MKT-1")
-
-    def fake_acli(self, d, body):
-        exe = os.path.join(d, "acli")
-        with open(exe, "w") as f:
-            f.write("#!/usr/bin/env python3\nimport json, os, sys\nSTATE = " + repr(os.path.join(d, "n")) + "\n" + body)
-        os.chmod(exe, os.stat(exe).st_mode | stat.S_IEXEC)
-        return exe
 
 class BulkChangelogTest(unittest.TestCase):
     def make(self, pages):
@@ -528,13 +542,68 @@ class BulkChangelogTest(unittest.TestCase):
         cl.search("project = MKT")
         self.assertEqual(len(cl.bodies), 2)  # cached
 
+    def test_count_and_projects_paginate(self):
+        cl = self.make([
+            {"issues": [{"id": "1", "key": "MKT-1", "fields": {}}, {"id": "2", "key": "MKT-2", "fields": {}}],
+             "isLast": True},
+            {"values": [{"key": "MKT", "name": "Marketing"}], "isLast": False},
+            {"values": [{"key": "OPS", "name": "Operations"}], "isLast": True},
+        ])
+        self.assertEqual(cl.count("project = MKT"), 2)
+        self.assertEqual(cl.bodies[0][1]["fields"], ["key"])
+        self.assertEqual([p["key"] for p in cl.projects()], ["MKT", "OPS"])
+        self.assertIn("startAt=1", cl.bodies[-1][1])
+
+
+class GatewayTest(unittest.TestCase):
+    def client(self, email, calls):
+        import io
+        import urllib.error
+        from unittest import mock
+
+        def urlopen(req, timeout=None):
+            url = req if isinstance(req, str) else req.full_url
+            calls.append(url)
+            if url.endswith("/_edge/tenant_info"):
+                return io.BytesIO(b'{"cloudId": "abc"}')
+            if url.startswith("https://x.atlassian.net/rest"):
+                raise urllib.error.HTTPError(url, 401, "no", {}, io.BytesIO(b"unauthorised"))
+            return io.BytesIO(b'{"displayName": "Bot", "accountType": "app"}')
+        env = {"ATLASSIAN_URL": "https://x.atlassian.net/jira/boards/1", "ATLASSIAN_EMAIL": email, "JIRA_TOKEN": "t"}
+        patches = [mock.patch.dict(os.environ, env), mock.patch("urllib.request.urlopen", urlopen)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return g.Changelog()
+
+    def test_scoped_token_switches_to_gateway_after_401(self):
+        calls = []
+        cl = self.client("me@x.com", calls)
+        self.assertEqual(cl.myself()["displayName"], "Bot")
+        self.assertEqual(calls[0], "https://x.atlassian.net/rest/api/3/myself")  # page path stripped from the URL
+        self.assertEqual(calls[-1], "https://api.atlassian.com/ex/jira/abc/rest/api/3/myself")
+        self.assertTrue(cl.via_gateway)
+
+    def test_service_account_uses_gateway_directly(self):
+        calls = []
+        cl = self.client("bot@serviceaccount.atlassian.com", calls)
+        cl.myself()
+        self.assertTrue(cl.service_account)
+        self.assertFalse(any(c.startswith("https://x.atlassian.net/rest") for c in calls))
+
+
+class FakeProjects:
+    def __init__(self, projects, labelled=()):
+        self._p, self._l = projects, labelled
+
+    def projects(self):
+        return self._p
+
+    def search(self, jql, fields=None):
+        return [{"key": k, "fields": {}} for k in self._l]
+
 
 class ProjectsTest(unittest.TestCase):
-    def test_acli_identity(self):
-        out = "✓ Authenticated\n  Site: x-team.atlassian.net\n  Email: me@x.com\n  Authentication Type: api_token"
-        self.assertEqual(g.acli_identity(out), ("https://x-team.atlassian.net", "me@x.com"))
-        self.assertEqual(g.acli_identity("not logged in"), (None, None))
-
     def test_jira_token_and_alias(self):
         old = {k: os.environ.pop(k, None) for k in ("ATLASSIAN_TOKEN", "JIRA_TOKEN")}
         try:
@@ -551,22 +620,6 @@ class ProjectsTest(unittest.TestCase):
                 if v is not None:
                     os.environ[k] = v
 
-    def test_acli_view_fallback_adds_dates(self):
-        body = textwrap.dedent("""\
-            a = sys.argv[1:]
-            if a[1:3] == ["workitem", "search"]:
-                assert "created" not in a[a.index("--fields") + 1]
-                print(json.dumps([{"id": "7", "key": "MKT-1", "fields": {"status": {"name": "Done"}}}]))
-            else:
-                print(json.dumps({"key": "MKT-1", "fields": {"created": "2026-10-01T00:00:00.000+0800",
-                                                            "parent": {"key": "MKT-9"}}}))
-            """)
-        with tempfile.TemporaryDirectory() as d:
-            a = g.Acli(AcliSubprocessTest.fake_acli(None, d, body))
-            out = a.search_with_dates("project = MKT")
-        self.assertEqual(out[0]["fields"]["parent"], {"key": "MKT-9"})
-        self.assertEqual(out[0]["fields"]["status"], {"name": "Done"})
-        self.assertEqual(out[0]["id"], "7")
     def args(self, **kw):
         return type("A", (), {"project": None, "all_projects": False, **kw})()
 
@@ -577,28 +630,25 @@ class ProjectsTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             g.resolve_projects(self.args())
 
+    def test_resolve_project_names_and_keys(self):
+        rest = FakeProjects([{"key": "CSNPBE", "name": "CSN Platform Backend"}, {"key": "IAM", "name": "Identity"}])
+        got = g.resolve_projects(self.args(project=["csn platform backend, iam", "Identity"]), rest)
+        self.assertEqual(got, ["CSNPBE", "IAM"])
+        with self.assertRaises(SystemExit) as e:
+            g.resolve_projects(self.args(project=["Platform"]), rest)
+        self.assertIn("CSNPBE (CSN Platform Backend)", str(e.exception))
+
     def test_parse_projects(self):
         self.assertEqual(g.parse_projects({"values": [{"key": "MKT", "name": "Marketing"}, {"name": "no key"}]}),
                          [{"key": "MKT", "name": "Marketing"}])
 
     def test_projects_command_ranks_by_label_use(self):
-        body = textwrap.dedent("""\
-            a = sys.argv[1:]
-            if a[1:3] == ["project", "list"]:
-                print(json.dumps([{"key": "ABC", "name": "Alpha"}, {"key": "MKT", "name": "Marketing"}]))
-            else:
-                print(json.dumps([{"key": "MKT-1"}, {"key": "MKT-2"}]))
-            """)
-        with tempfile.TemporaryDirectory() as d:
-            os.environ["ACLI_PATH"] = AcliSubprocessTest.fake_acli(None, d, body)
-            try:
-                from io import StringIO
-                from contextlib import redirect_stdout
-                buf = StringIO()
-                with redirect_stdout(buf):
-                    g.projects_cmd(type("A", (), {"label": "AISDLC", "days": 180, "debug": False})())
-            finally:
-                os.environ.pop("ACLI_PATH")
+        from io import StringIO
+        from contextlib import redirect_stdout
+        rest = FakeProjects([{"key": "ABC", "name": "Alpha"}, {"key": "MKT", "name": "Marketing"}], ["MKT-1", "MKT-2"])
+        buf = StringIO()
+        with redirect_stdout(buf):
+            g.projects_cmd(type("A", (), {"label": "AISDLC", "days": 180, "debug": False})(), rest)
         out = json.loads(buf.getvalue())
         self.assertEqual([p["key"] for p in out["projects"]], ["MKT", "ABC"])
         self.assertEqual(out["projects"][0]["labelled_issues_sampled"], 2)

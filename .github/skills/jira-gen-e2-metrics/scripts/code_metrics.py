@@ -64,9 +64,11 @@ def run(m, dev):
     """Compute code metrics for the Done stories of each cohort in the report period."""
     stories = {}
     traceability = {}
+    with_code = {i["key"] for c in g.COHORTS
+                 for i in m.find(m.remember("code", f"{c}, with linked commits", m.done_jql(c, HAS_CODE)))}
     for c in g.COHORTS:
         done = m.done_stories("code", c)
-        linked = m.find(m.remember("code", f"{c}, with linked commits", m.done_jql(c, HAS_CODE)))
+        linked = [i for i in done if i["key"] in with_code]
         stories[c] = linked
         traceability[c] = {"done": len(done), "with_code": len(linked),
                            "pct": round(100 * len(linked) / len(done), 1) if done else None}

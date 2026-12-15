@@ -11,7 +11,7 @@ implements them.
 - **`BITBUCKET_TOKEN`** in the environment or the git-ignored `.env`: an Atlassian API token created
   with **Create API token with scopes**, app **Bitbucket**, with read access to repositories and pull
   requests. The normal Jira token is rejected by Bitbucket ("API Token provided has no Bitbucket scopes").
-  The account email comes from `ATLASSIAN_EMAIL` or the acli login (`BITBUCKET_EMAIL` overrides it).
+  The account email comes from `ATLASSIAN_EMAIL` (`BITBUCKET_EMAIL` overrides it, e.g. when Jira uses a service account).
 - **Scopes:** `read:repository` is required. `read:workspace` is optional: it lets the skill find the
   workspaces itself. Without it, set **`BITBUCKET_WORKSPACE`** in `.env` (or pass `--bb-workspace`); the
   skill can then list that workspace's repositories with `read:repository` alone. No write scopes are needed.

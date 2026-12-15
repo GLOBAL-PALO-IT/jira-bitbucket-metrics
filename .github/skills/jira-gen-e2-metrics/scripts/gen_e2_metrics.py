@@ -1,25 +1,22 @@
 #!/usr/bin/env python3
-"""Gen-e2 (AISDLC) delivery metrics from Jira, using the Atlassian CLI (acli).
+"""Gen-e2 (AISDLC) delivery metrics from Jira Cloud, using the Jira REST API (read-only).
 
 Commands:
-  doctor                 check acli, its login, and the ATLASSIAN_* variables (prints JSON, no secrets)
-  report [options]       compute the metrics and print a Markdown (or JSON) report
+  doctor                 test the Jira and Bitbucket tokens and the chosen projects (prints JSON, no secrets)
+  projects               list visible projects, ranked by recent use of the gen-e2 label
+  statuses               list workflow statuses and the suggested To Do / In Progress / Review matching
+  report [options]       compute the metrics and print a Markdown, JSON or HTML report
   bb-repos               list Bitbucket repositories updated since a date (needs BITBUCKET_TOKEN)
 
-acli handles login, counts and project listing. acli can't return dates, parent links or change
-history, so issue lists and history come from the Jira REST API (read-only) with the same API token.
-Without a token, metrics that need history are skipped and the others still run.
-
 Environment (or the nearest .env up to the repo root):
+  ATLASSIAN_URL      https://<site>.atlassian.net
+  ATLASSIAN_EMAIL    account email for the token
   JIRA_TOKEN         Jira API token (id.atlassian.com > Security > API tokens); ATLASSIAN_TOKEN also accepted
-  ATLASSIAN_URL      https://<site>.atlassian.net (default: the site acli is logged in to)
-  ATLASSIAN_EMAIL    account email for the token (default: the email acli is logged in with)
   BITBUCKET_TOKEN    API token with Bitbucket scopes, only for `report --bitbucket` and `bb-repos`
-  ATLASSIAN_PROJECT  default project key(s), comma-separated (optional)
+  ATLASSIAN_PROJECT  default project key(s) or name(s), comma-separated (optional)
   BITBUCKET_WORKSPACE  Bitbucket workspace(s) to scan, comma-separated: every repository updated in the period
                      is searched for ticket keys (optional; not needed if the token has read:workspace)
   BITBUCKET_REPOS    limit the scan to these repositories, WORKSPACE/REPO comma-separated (optional)
-  ACLI_PATH          optional path to the acli binary
 """
 
 import argparse
@@ -29,9 +26,7 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import statistics
-import subprocess
 import sys
 import time
 import urllib.error
@@ -47,7 +42,6 @@ if __name__ == "__main__":
 ALL_METRICS = ("1", "2", "13", "14", "15", "16")
 COHORTS = ("gen-e2", "other")
 ISSUE_FIELDS = "issuetype,status,created,resolutiondate,statuscategorychangedate,labels,parent"
-ACLI_SEARCH_FIELDS = "key,issuetype,status,labels"  # acli workitem search rejects date fields and parent
 PARENT_CHUNK = 50  # epics per "parent in (...)" search, keeps JQL short
 
 
@@ -69,7 +63,11 @@ def find_env_file(start):
         d = parent
 
 
+ENV_OVERRIDDEN = []  # shell variables replaced by a different value from .env
+
+
 def load_env(path=None):
+    """Load .env; its values win over the shell, so a stale token exported in ~/.zshrc can't shadow it."""
     path = path or find_env_file(os.getcwd())
     if not path or not os.path.isfile(path):
         return None
@@ -83,7 +81,9 @@ def load_env(path=None):
             v = v.strip()
             if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
                 v = v[1:-1]
-            if k and k not in os.environ:
+            if k and v:
+                if os.environ.get(k) not in (None, v):
+                    ENV_OVERRIDDEN.append(k)
                 os.environ[k] = v
     return path
 
@@ -103,7 +103,9 @@ def site_url():
     u = u.strip().rstrip("/")
     if u.startswith("http://"):
         raise SystemExit("ATLASSIAN_URL must use https://")
-    return u if u.startswith("https://") else "https://" + u
+    u = u if u.startswith("https://") else "https://" + u
+    # Accept any page URL from the site (board, issue, …); only the host is used.
+    return "https://" + urllib.parse.urlsplit(u).netloc
 
 
 # ---------- dates ----------
@@ -137,57 +139,6 @@ def month_range(ym):
     return date(y, m, 1), date(y, m, calendar.monthrange(y, m)[1])
 
 
-# ---------- acli ----------
-
-def acli_exe():
-    p = cfg("ACLI_PATH")
-    if p:
-        return p if os.path.isfile(p) else None
-    return shutil.which("acli")
-
-
-def acli_status(exe):
-    try:
-        r = subprocess.run([exe, "jira", "auth", "status"], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=60)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return False, str(e)
-    out = (r.stdout + r.stderr).strip()
-    authed = r.returncode == 0 and not re.search(
-        r"not (logged|authenticated)|unauthenticated|no (active )?account|please (log ?in|authenticate)", out, re.I)
-    return authed, out[:300]
-
-
-def acli_identity(status_out):
-    """Site URL and email from `acli jira auth status` output, e.g. 'Site: x.atlassian.net', 'Email: me@x.com'."""
-    site = re.search(r"Site:\s*(\S+)", status_out or "")
-    email = re.search(r"Email:\s*(\S+@\S+)", status_out or "")
-    url = site.group(1) if site else None
-    if url and not url.startswith("https://"):
-        url = "https://" + url.split("://", 1)[-1]
-    return url, email.group(1) if email else None
-
-
-def fill_from_acli():
-    """Default ATLASSIAN_URL/ATLASSIAN_EMAIL to acli's login, so only the token has to be configured.
-    Returns which values came from acli."""
-    if cfg("ATLASSIAN_URL") and cfg("ATLASSIAN_EMAIL"):
-        return []
-    exe = acli_exe()
-    if not exe:
-        return []
-    authed, out = acli_status(exe)
-    if not authed:
-        return []
-    url, email = acli_identity(out)
-    filled = []
-    for name, value in (("ATLASSIAN_URL", url), ("ATLASSIAN_EMAIL", email)):
-        if value and not cfg(name):
-            os.environ[name] = value
-            filled.append(name)
-    return filled
-
-
 def bitbucket_client(debug=False):
     """Bitbucket API client from BITBUCKET_TOKEN (an API token with Bitbucket scopes) and the account email."""
     token, email = cfg("BITBUCKET_TOKEN"), cfg("BITBUCKET_EMAIL") or cfg("ATLASSIAN_EMAIL")
@@ -200,7 +151,7 @@ def bitbucket_client(debug=False):
 
 
 def normalize_issues(data):
-    """Accept the shapes acli --json may return and yield {'key', 'fields'} dicts."""
+    """Accept the issue list shapes Jira may return and yield {'key', 'id', 'fields'} dicts."""
     if isinstance(data, dict):
         for k in ("issues", "workItems", "values", "results"):
             if isinstance(data.get(k), list):
@@ -219,55 +170,6 @@ def normalize_issues(data):
     return out
 
 
-class Acli:
-    def __init__(self, exe, debug=False):
-        self.exe, self.debug, self.cache = exe, debug, {}
-
-    def run(self, *args):
-        if self.debug:
-            print("+ acli jira " + " ".join(args), file=sys.stderr)
-        r = subprocess.run([self.exe, "jira", *args], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=600)
-        if r.returncode:
-            raise JiraError(f"acli {' '.join(args[:2])}: {(r.stderr or r.stdout).strip()[:500]}")
-        return r.stdout
-
-    def search(self, jql, fields=ACLI_SEARCH_FIELDS):
-        """acli search only allows display fields (no dates or parent); see search_with_dates."""
-        if (jql, fields) in self.cache:
-            return self.cache[(jql, fields)]
-        out = self.run("workitem", "search", "--jql", jql, "--fields", fields, "--json", "--paginate").strip()
-        try:
-            data = json.loads(out) if out else []
-        except ValueError:
-            raise JiraError(f"acli search returned non-JSON output: {out[:300]}")
-        self.cache[(jql, fields)] = normalize_issues(data)
-        return self.cache[(jql, fields)]
-
-    def view(self, key, fields=ISSUE_FIELDS):
-        out = self.run("workitem", "view", key, "--fields", fields, "--json").strip()
-        try:
-            data = json.loads(out)
-        except ValueError:
-            raise JiraError(f"acli view returned non-JSON output: {out[:300]}")
-        return data.get("fields") if isinstance(data.get("fields"), dict) else data
-
-    def search_with_dates(self, jql):
-        """Fallback without REST credentials: one acli view per issue (slow, about 2-3 s each)."""
-        if ("dates", jql) in self.cache:
-            return self.cache[("dates", jql)]
-        issues = [{**i, "fields": {**i["fields"], **self.view(i["key"])}} for i in self.search(jql)]
-        self.cache[("dates", jql)] = issues
-        return issues
-
-    def count(self, jql):
-        out = self.run("workitem", "search", "--jql", jql, "--count")
-        nums = re.findall(r"\d+", out)
-        if not nums:
-            return len(self.search(jql, "key"))
-        return int(nums[-1])
-
-
 # ---------- REST (issue search and change history) ----------
 
 BULK_CHUNK = 1000  # Jira's limit on issues per /changelog/bulkfetch request
@@ -280,7 +182,25 @@ def epoch_to_iso(value):
     return value
 
 
+def http_error(method, path, e):
+    hint = {401: " (check ATLASSIAN_EMAIL and JIRA_TOKEN: the token may be wrong, expired or for another account; "
+                 "for a service account use its @serviceaccount.atlassian.com email)",
+            403: " (the account can't access this: check project permissions or the token's scopes)",
+            404: " (not found: check ATLASSIAN_URL and the project keys)"}.get(e.code, "")
+    return JiraError(f"{method} {path}: HTTP {e.code}{hint} {e.read().decode(errors='replace')[:300]}")
+
+
+GATEWAY = "https://api.atlassian.com/ex/jira/"
+SERVICE_ACCOUNT_DOMAIN = "@serviceaccount.atlassian.com"
+
+
 class Changelog:
+    """Jira REST client: issue search, counts, projects, statuses and change history.
+
+    Classic API tokens work against the site URL. Scoped API tokens, and the tokens of service accounts
+    (emails ending @serviceaccount.atlassian.com), only work through the api.atlassian.com gateway, so a
+    service account goes there directly and any other account switches there after a 401 from the site.
+    """
     def __init__(self, debug=False):
         self.base, email, token = site_url(), cfg("ATLASSIAN_EMAIL"), cfg("JIRA_TOKEN")
         self.missing = [n for n, v in (("ATLASSIAN_URL", self.base), ("ATLASSIAN_EMAIL", email),
@@ -288,34 +208,91 @@ class Changelog:
         self.auth = None if self.missing else "Basic " + base64.b64encode(f"{email}:{token}".encode()).decode()
         self.debug, self.cache = debug, {}
         self.fallback_reason = None
+        self.root, self.via_gateway, self.gateway_tried = self.base, False, False
+        self.service_account = bool(email and email.lower().endswith(SERVICE_ACCOUNT_DOMAIN))
+        if self.service_account and not self.missing:
+            self.use_gateway()
 
     @property
     def available(self):
         return not self.missing
 
-    def _get(self, path):
-        for attempt in range(5):
-            req = urllib.request.Request(self.base + path, headers={
-                "Authorization": self.auth, "Accept": "application/json"})
+    def cloud_id(self):
+        if cfg("ATLASSIAN_CLOUD_ID"):
+            return cfg("ATLASSIAN_CLOUD_ID")
+        try:
+            with urllib.request.urlopen(self.base + "/_edge/tenant_info", timeout=30) as r:
+                return json.loads(r.read() or b"{}").get("cloudId")
+        except (urllib.error.URLError, ValueError):
+            return None
+
+    def use_gateway(self):
+        """Switch to api.atlassian.com once; returns False if already tried or the cloud ID is unknown."""
+        if self.gateway_tried:
+            return False
+        self.gateway_tried = True
+        cloud = self.cloud_id()
+        if not cloud:
+            return False
+        self.root, self.via_gateway = GATEWAY + cloud, True
+        if self.debug:
+            print(f"+ using {self.root} (scoped token or service account)", file=sys.stderr)
+        return True
+
+    def _request(self, method, path, body=None):
+        for attempt in range(6):
+            headers = {"Authorization": self.auth, "Accept": "application/json"}
+            data = None
+            if body is not None:
+                data, headers["Content-Type"] = json.dumps(body).encode(), "application/json"
+            req = urllib.request.Request(self.root + path, method=method, data=data, headers=headers)
             try:
-                with urllib.request.urlopen(req, timeout=60) as r:
+                with urllib.request.urlopen(req, timeout=120) as r:
                     return json.loads(r.read() or b"{}")
             except urllib.error.HTTPError as e:
-                if e.code == 429 and attempt < 4:
+                if e.code == 429 and attempt < 5:
                     time.sleep(float(e.headers.get("Retry-After") or 2 ** attempt))
                     continue
-                raise JiraError(f"GET {path}: HTTP {e.code} {e.read().decode(errors='replace')[:300]}")
+                if e.code == 401 and not self.via_gateway and self.use_gateway():
+                    continue
+                raise http_error(method, path, e)
             except urllib.error.URLError as e:
-                raise JiraError(f"GET {path}: {e.reason}")
-        raise JiraError(f"GET {path}: rate limited")
+                raise JiraError(f"{method} {path}: {e.reason}")
+        raise JiraError(f"{method} {path}: rate limited")
+
+    def _get(self, path):
+        return self._request("GET", path)
 
     def get_json(self, path):
         return self._get(path)
+
+    def myself(self):
+        return self._get("/rest/api/3/myself")
+
+    def projects(self):
+        """Every project the account can browse: [{'key', 'name'}]."""
+        if ("projects",) in self.cache:
+            return self.cache[("projects",)]
+        out, start = [], 0
+        while True:
+            page = self._get(f"/rest/api/3/project/search?startAt={start}&maxResults=50")
+            values = page.get("values", [])
+            out += parse_projects(values)
+            start += len(values)
+            if page.get("isLast", True) or not values:
+                break
+        self.cache[("projects",)] = out
+        return out
+
+    def count(self, jql):
+        return len(self.search(jql, "key"))
 
     def search(self, jql, fields=ISSUE_FIELDS):
         """POST /rest/api/3/search/jql: issues with dates and parent, 100 per call."""
         if ("search", jql) in self.cache:
             return self.cache[("search", jql)]
+        if ("search", jql, fields) in self.cache:
+            return self.cache[("search", jql, fields)]
         if self.debug:
             print(f"+ rest search {jql}", file=sys.stderr)
         issues, token = [], None
@@ -328,24 +305,11 @@ class Changelog:
             token = page.get("nextPageToken")
             if not token or page.get("isLast"):
                 break
-        self.cache[("search", jql)] = issues
+        self.cache[("search", jql) if fields == ISSUE_FIELDS else ("search", jql, fields)] = issues
         return issues
 
     def _post(self, path, body):
-        for attempt in range(5):
-            req = urllib.request.Request(self.base + path, method="POST", data=json.dumps(body).encode(), headers={
-                "Authorization": self.auth, "Accept": "application/json", "Content-Type": "application/json"})
-            try:
-                with urllib.request.urlopen(req, timeout=120) as r:
-                    return json.loads(r.read() or b"{}")
-            except urllib.error.HTTPError as e:
-                if e.code == 429 and attempt < 4:
-                    time.sleep(float(e.headers.get("Retry-After") or 2 ** attempt))
-                    continue
-                raise JiraError(f"POST {path}: HTTP {e.code} {e.read().decode(errors='replace')[:300]}")
-            except urllib.error.URLError as e:
-                raise JiraError(f"POST {path}: {e.reason}")
-        raise JiraError(f"POST {path}: rate limited")
+        return self._request("POST", path, body)
 
     def prefetch(self, issues):
         """Bulk-load change history for `issues` via POST /changelog/bulkfetch.
@@ -416,34 +380,17 @@ def status_entry(s):
     return {"name": s.get("name"), "category": cat.get("key") or (cat.get("name") or "").lower() or None}
 
 
-def discover_statuses(rest, acli, projects, story_type, epic_type):
+def discover_statuses(rest, projects, story_type, epic_type):
     """Return {'story': [...], 'epic': [...], 'source': ...}; each item {'name', 'category'}."""
     found = {"story": {}, "epic": {}}
-    source = None
-    if rest.available and projects:
-        source = "rest: /rest/api/3/project/{key}/statuses (full workflow)"
-        for p in projects:
-            for it in rest.get_json(f"/rest/api/3/project/{urllib.parse.quote(p)}/statuses"):
-                kind = {story_type.lower(): "story", epic_type.lower(): "epic"}.get((it.get("name") or "").lower())
-                for s in it.get("statuses", []) if kind else []:
-                    e = status_entry(s)
-                    found[kind][e["name"]] = e
-    if not any(found.values()):
-        source = "acli: statuses currently used by issues (may miss unused statuses)"
-        scope = f"project in ({', '.join(q(p) for p in projects)}) AND " if projects else ""
-        for kind, itype in (("story", story_type), ("epic", epic_type)):
-            jql = f"{scope}issuetype = {q(itype)} ORDER BY updated DESC"
-            out = acli.run("workitem", "search", "--jql", jql, "--fields", "status", "--json", "--limit", "500")
-            try:
-                issues = normalize_issues(json.loads(out or "[]"))
-            except ValueError:
-                raise JiraError(f"acli search returned non-JSON output: {out[:300]}")
-            for i in issues:
-                s = i["fields"].get("status")
-                e = status_entry(s) if isinstance(s, dict) else {"name": s, "category": None}
-                if e["name"]:
-                    found[kind].setdefault(e["name"], e)
-    return {"source": source, "story": list(found["story"].values()), "epic": list(found["epic"].values())}
+    for p in projects:
+        for it in rest.get_json(f"/rest/api/3/project/{urllib.parse.quote(p)}/statuses"):
+            kind = {story_type.lower(): "story", epic_type.lower(): "epic"}.get((it.get("name") or "").lower())
+            for s in it.get("statuses", []) if kind else []:
+                e = status_entry(s)
+                found[kind][e["name"]] = e
+    return {"source": "rest: /rest/api/3/project/{key}/statuses (full workflow)",
+            "story": list(found["story"].values()), "epic": list(found["epic"].values())}
 
 
 def suggest_statuses(discovered):
@@ -655,16 +602,22 @@ def q(value):
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+LATE_LABEL_POLICIES = ("other", "exclude", "count")
+
+
 class Metrics:
-    def __init__(self, acli, changelog, projects, label, start, end, todo_statuses,
+    def __init__(self, jira, changelog, projects, label, start, end, todo_statuses,
                  story_type="Story", epic_type="Epic", log=None, in_progress_statuses=("In Progress",),
-                 review_statuses=("In Review",)):
-        self.acli, self.cl = acli, changelog
+                 review_statuses=("In Review",), late_label="other"):
+        self.jira, self.cl = jira, changelog
         self.label, self.start, self.end = label, start, end
         self.todo = todo_statuses
         self.in_progress = list(in_progress_statuses)
         self.review = list(review_statuses)
         self.story, self.epic = story_type, epic_type
+        self.late_label = late_label
+        self.late = {}  # key -> {"labelled", "started"} for issues labelled after work started
+        self.collecting = False  # True while gathering issues for the bulk history fetch
         self.scope = f"project in ({', '.join(q(p) for p in projects)})" if projects else ""
         self.notes, self.jql = [], {}
         self.raw_searches, self.raw_issues = [], {}
@@ -695,15 +648,15 @@ class Metrics:
         return jql
 
     def find(self, jql):
-        """Issues with dates and parent: REST search when credentials are set, else acli view per issue."""
-        found = self.cl.search(jql) if self.cl.available and hasattr(self.cl, "search") else self.acli.search_with_dates(jql)
+        """Issues with dates and parent."""
+        found = self.jira.search(jql)
         self.raw_searches.append({"jql": jql, "keys": [i["key"] for i in found]})
         for i in found:
             self.raw_issues.setdefault(i["key"], issue_snapshot(i))
         return found
 
     def count(self, jql):
-        n = self.acli.count(jql)
+        n = self.jira.count(jql)
         self.raw_searches.append({"jql": jql, "count": n})
         return n
 
@@ -712,6 +665,55 @@ class Metrics:
             return True
         self.notes.append(f"Metric {metric} skipped: changelog needs {', '.join(self.cl.missing)}.")
         return False
+
+    # ---- late labelling: the gen-e2 label added after work on the issue had started ----
+
+    def label_added_at(self, issue):
+        """When the gen-e2 label was last added, or None if the issue was created with it."""
+        added = None
+        for h in self.cl.get(issue["key"]):
+            for it in h.get("items", []):
+                if (it.get("field") or "").lower() != "labels":
+                    continue
+                before, after = (it.get("fromString") or "").split(), (it.get("toString") or "").split()
+                if self.label in after and self.label not in before:
+                    added = parse_dt(h.get("created"))
+        return added
+
+    def is_late(self, issue):
+        if issue["key"] in self.late:
+            return True
+        if self.label not in (issue["fields"].get("labels") or []) or not self.cl.available:
+            return False
+        labelled = self.label_added_at(issue)
+        if not labelled:
+            return False
+        started = entered_status_at(issue["fields"], self.cl.get(issue["key"]), self.in_progress)
+        if started and labelled > started:
+            self.late[issue["key"]] = {"labelled": labelled.isoformat(), "started": started.isoformat()}
+            return True
+        return False
+
+    def by_cohort(self, fetch, cohort):
+        """fetch(cohort) runs the cohort's JQL (which reads labels as they are now); this moves late-labelled
+        gen-e2 issues to 'other' or drops them, per --late-label."""
+        if self.late_label == "count" or not self.cl.available or self.collecting:
+            return fetch(cohort)
+        gen = fetch("gen-e2")
+        if hasattr(self.cl, "prefetch"):
+            self.cl.prefetch(gen)
+        late = [i for i in gen if self.is_late(i)]
+        if cohort == "gen-e2":
+            return [i for i in gen if i["key"] not in {x["key"] for x in late}]
+        return fetch("other") + (late if self.late_label == "other" else [])
+
+    def cohort_of(self, issue):
+        """'gen-e2', 'other', or None (excluded) for one issue, by its labels now and --late-label."""
+        if self.label not in (issue["fields"].get("labels") or []):
+            return "other"
+        if self.late_label != "count" and self.is_late(issue):
+            return None if self.late_label == "exclude" else "other"
+        return "gen-e2"
 
     def done_jql(self, cohort, *extra):
         # Same rule as done_at(): resolution date, or the status-category date when there is no resolution.
@@ -722,7 +724,7 @@ class Metrics:
                             self.cohort(cohort), *extra)
 
     def done_stories(self, metric, cohort):
-        return self.find(self.remember(metric, cohort, self.done_jql(cohort)))
+        return self.by_cohort(lambda c: self.find(self.remember(metric, c, self.done_jql(c))), cohort)
 
     def in_period(self, t):
         tz = datetime.now().astimezone().tzinfo
@@ -734,9 +736,11 @@ class Metrics:
         """Candidates for a status change in the period: created before its end and updated since its start.
         The change itself is checked in the history, not with JQL `CHANGED ... DURING`, which doesn't see
         history from Jira's importers."""
-        jql = self.jql_for(f"issuetype = {q(itype)}", f"created < {q(self.d_to_excl)}",
-                           f"updated >= {q(self.d_from)}", self.cohort(cohort))
-        return self.find(self.remember(metric, f"{cohort}, {label}", jql))
+        def fetch(c):
+            jql = self.jql_for(f"issuetype = {q(itype)}", f"created < {q(self.d_to_excl)}",
+                               f"updated >= {q(self.d_from)}", self.cohort(c))
+            return self.find(self.remember(metric, f"{c}, {label}", jql))
+        return self.by_cohort(fetch, cohort)
 
     def reviewed_stories(self, metric, cohort):
         """Candidate stories for the Review tables (see touched_in_period)."""
@@ -772,9 +776,11 @@ class Metrics:
         return entered_status_at(issue["fields"], self.cl.get(issue["key"]), before_review or self.in_progress)
 
     def created_stories(self, metric, cohort):
-        jql = self.jql_for(f"issuetype = {q(self.story)}", f"created >= {q(self.d_from)}",
-                           f"created < {q(self.d_to_excl)}", self.cohort(cohort))
-        return self.find(self.remember(metric, cohort, jql))
+        def fetch(c):
+            jql = self.jql_for(f"issuetype = {q(self.story)}", f"created >= {q(self.d_from)}",
+                               f"created < {q(self.d_to_excl)}", self.cohort(c))
+            return self.find(self.remember(metric, c, jql))
+        return self.by_cohort(fetch, cohort)
 
     def story_state(self, fields):
         """'done', 'review' or 'open', from the story's current status."""
@@ -898,7 +904,10 @@ class Metrics:
             jql = self.jql_for(f"key in ({', '.join(q(k) for k in chunk)})", f"issuetype = {q(self.epic)}")
             for e in self.find(self.remember("13", "epics of active stories", jql)):
                 f = e["fields"]
-                epics.append({"epic": e["key"], "cohort": "gen-e2" if self.label in (f.get("labels") or []) else "other",
+                cohort = self.cohort_of(e)
+                if cohort is None:
+                    continue
+                epics.append({"epic": e["key"], "cohort": cohort,
                               "status": status_name(f) or "?", "active_stories": by_epic.get(e["key"], 0)})
         out = {c: sum(1 for e in epics if e["cohort"] == c) for c in COHORTS}
         out.update({
@@ -913,12 +922,22 @@ class Metrics:
         base = (f"issuetype = {q(self.story)}", f"created >= {q(self.d_from)}", f"created < {q(self.d_to_excl)}")
         total = self.count(self.remember("14", "all stories", self.jql_for(*base)))
         gen = self.count(self.remember("14", "gen-e2 stories", self.jql_for(*base, self.cohort("gen-e2"))))
+        if self.late_label != "count" and self.cl.available and gen:
+            issues = self.find(self.jql_for(*base, self.cohort("gen-e2")))
+            if hasattr(self.cl, "prefetch"):
+                self.cl.prefetch(issues)
+            late = sum(1 for i in issues if self.is_late(i))
+            gen -= late
+            if self.late_label == "exclude":
+                total -= late
         return {"total": total, "gen-e2": gen, "pct": round(100 * gen / total, 1) if total else None}
 
     def epics_created(self, metric, cohort):
-        jql = self.jql_for(f"issuetype = {q(self.epic)}", f"created >= {q(self.d_from)}",
-                           f"created < {q(self.d_to_excl)}", self.cohort(cohort))
-        return self.find(self.remember(metric, cohort, jql))
+        def fetch(c):
+            jql = self.jql_for(f"issuetype = {q(self.epic)}", f"created >= {q(self.d_from)}",
+                               f"created < {q(self.d_to_excl)}", self.cohort(c))
+            return self.find(self.remember(metric, c, jql))
+        return self.by_cohort(fetch, cohort)
 
     def children_of(self, epics):
         """Child stories grouped by parent key, using one search per PARENT_CHUNK epics."""
@@ -987,20 +1006,11 @@ class Metrics:
         and one batch of epics (metric 16)."""
         if not self.cl.available or not hasattr(self.cl, "prefetch"):
             return
-        stories, epics = [], []
-        for c in COHORTS:
-            if "1" in which and self.review:
-                stories += self.created_stories("1", c)
-            if "2" in which:
-                stories += self.done_stories("2", c)
-                if self.review:
-                    stories += self.reviewed_stories("2", c)
-            if "15" in which:
-                stories += [ch for kids in self.children_of(self.epics_created("15", c)).values() for ch in kids]
-            if "16" in which:
-                epics += self.epics_created("16", c)
-        if "13" in which:
-            stories += self.active_candidates()
+        self.collecting = True
+        try:
+            stories, epics = self.collect_for_prefetch(which)
+        finally:
+            self.collecting = False
         for kind, issues in (("story", stories), ("epic", epics)):
             issues = list({i["key"]: i for i in issues}.values())
             if issues:
@@ -1008,7 +1018,29 @@ class Metrics:
                 self.cl.prefetch(issues)
         no_id = sum(1 for i in stories + epics if not i.get("id"))
         if no_id:
-            self.notes.append(f"{no_id} issues had no id in the acli output; their history was fetched one issue at a time.")
+            self.notes.append(f"{no_id} issues had no id in the search results; their history was fetched one issue at a time.")
+
+    def collect_for_prefetch(self, which):
+        stories, epics = [], []
+        late_check = self.late_label != "count"
+        for c in COHORTS:
+            if "1" in which and (self.review or late_check):
+                stories += self.created_stories("1", c)
+            if "2" in which:
+                stories += self.done_stories("2", c)
+                if self.review:
+                    stories += self.reviewed_stories("2", c)
+            if "14" in which and late_check and c == "gen-e2":
+                stories += self.created_stories("14", c)
+            if "15" in which:
+                created = self.epics_created("15", c)
+                epics += created if late_check else []
+                stories += [ch for kids in self.children_of(created).values() for ch in kids]
+            if "16" in which:
+                epics += self.epics_created("16", c)
+        if "13" in which:
+            stories += self.active_candidates()
+        return stories, epics
 
     def run(self, which):
         results = {}
@@ -1025,6 +1057,13 @@ class Metrics:
         reason = getattr(self.cl, "fallback_reason", None)
         if reason:
             self.notes.append(f"Bulk history fetch unavailable ({reason}); history was fetched one issue at a time.")
+        if self.late:
+            what = {"other": "counted as other", "exclude": "left out of both cohorts",
+                    "count": "still counted as gen-e2"}[self.late_label]
+            keys = sorted(self.late)
+            self.notes.append(f"Late-labelled: {len(keys)} issue(s) got the {self.label} label after work had started "
+                              f"and were {what} (--late-label {self.late_label}): {', '.join(keys[:30])}"
+                              + (" …" if len(keys) > 30 else "") + ".")
         return results
 
 
@@ -1092,7 +1131,9 @@ def render_m1(r):
 def render_markdown(meta, results, jql, notes, code=None, bitbucket=None):
     L = [f"# Gen-e2 delivery metrics: {meta['from']} to {meta['to']}", "",
          f"- Projects: {', '.join(meta['projects']) or 'all (no project filter)'}",
-         f"- Gen-e2 = label `{meta['label']}`; \"other\" = issues without that label",
+         f"- Gen-e2 = label `{meta['label']}`; \"other\" = issues without that label"
+         + {"other": " or given it only after work started", "exclude": "; issues given it only after work started are excluded",
+            "count": ""}.get(meta.get("late_label", "count"), ""),
          f"- To Do status: {', '.join(meta['todo_statuses'])}; In Progress status: {', '.join(meta['in_progress_statuses'])}; "
          f"Review status: {', '.join(meta.get('review_statuses') or ['none'])}",
          f"- Generated: {meta['generated']}", ""]
@@ -1184,57 +1225,87 @@ def render_markdown(meta, results, jql, notes, code=None, bitbucket=None):
 
 # ---------- commands ----------
 
-def doctor(env_file):
-    exe = acli_exe()
-    authed, status_out = acli_status(exe) if exe else (False, None)
-    from_acli = fill_from_acli()
-    env = {n: ("from acli login" if n in from_acli else "set" if cfg(n) else "missing") for n in
-           ("ATLASSIAN_URL", "ATLASSIAN_EMAIL", "JIRA_TOKEN", "ATLASSIAN_PROJECT", "BITBUCKET_WORKSPACE",
-            "BITBUCKET_REPOS")}
-    report = {
-        "env_file": env_file,
-        "acli": {"path": exe, "authenticated": authed, "status": status_out},
-        "env": env,
-        "searches_ready": bool(exe and authed),
-        "changelog_ready": all(env[n] != "missing" for n in ("ATLASSIAN_URL", "ATLASSIAN_EMAIL", "JIRA_TOKEN")),
-    }
-    if env["JIRA_TOKEN"] == "missing":
-        report["token_hint"] = ("Only the API token is missing: add JIRA_TOKEN=<token> "
-                                "to a git-ignored .env in the repo. Site and email are read from the acli login.")
-    if not exe:
-        report["acli_install"] = {
-            "macOS": "brew tap atlassian/homebrew-acli && brew install acli",
-            "docs": "https://developer.atlassian.com/cloud/acli/guides/install-acli/",
-        }
-    elif not authed:
-        report["acli_login"] = ("run `acli jira auth login --web`, or pipe the token: "
-                                "echo $JIRA_TOKEN | acli jira auth login --site <site> --email <email> --token")
-    report["bitbucket"] = {"token": "set" if cfg("BITBUCKET_TOKEN") else "missing (only needed for --bitbucket)"}
-    if cfg("BITBUCKET_TOKEN"):
+JIRA_SETUP_HINT = ("Add these lines to a git-ignored .env in the repo root: ATLASSIAN_URL=https://<site>.atlassian.net, "
+                   "ATLASSIAN_EMAIL=<your Atlassian account email>, JIRA_TOKEN=<API token from "
+                   "https://id.atlassian.com/manage-profile/security/api-tokens>.")
+BITBUCKET_SETUP_HINT = ("Add BITBUCKET_TOKEN=<API token with Bitbucket scopes read:repository:bitbucket and "
+                        "read:workspace:bitbucket> to .env (create it at https://id.atlassian.com/manage-profile/security/"
+                        "api-tokens > Create API token with scopes > Bitbucket). The Jira token won't work for Bitbucket.")
+
+
+def jira_client(debug=False):
+    rest = Changelog(debug)
+    if rest.missing:
+        raise SystemExit(f"Jira needs {', '.join(rest.missing)}. {JIRA_SETUP_HINT} Then run `doctor`.")
+    return rest
+
+
+def check_jira():
+    """Test the Jira credentials with one call: (client or None, status dict)."""
+    rest = Changelog()
+    if rest.missing:
+        return None, {"ready": False, "error": f"missing {', '.join(rest.missing)}", "hint": JIRA_SETUP_HINT}
+    try:
+        me = rest.myself()
+    except JiraError as e:
+        return None, {"ready": False, "site": rest.base, "service_account": rest.service_account,
+                      "error": str(e)[:300]}
+    status = {"ready": True, "site": rest.base, "user": me.get("displayName"),
+              "account_type": me.get("accountType"), "service_account": rest.service_account or me.get("accountType") == "app",
+              "api": "api.atlassian.com gateway (scoped token or service account)" if rest.via_gateway else "site URL"}
+    try:
+        if not rest.projects():
+            status["warning"] = ("the account can't see any project. A service account must be given Browse Projects "
+                                 "on each project (add it to a project role or group); a scoped token needs "
+                                 "read:jira-work and read:jira-user.")
+    except JiraError as e:
+        status["warning"] = f"can't list projects: {str(e)[:200]}"
+    return rest, status
+
+
+def check_bitbucket():
+    if not cfg("BITBUCKET_TOKEN"):
+        return {"ready": False, "token": "missing", "hint": BITBUCKET_SETUP_HINT}
+    try:
+        ok, granted, error = bitbucket_client().probe()
+    except JiraError as e:
+        ok, granted, error = False, None, str(e)
+    bb = {"token": "set"}
+    if granted is None and ok:
+        bb.update(ready=True, repository_discovery=True)
+    elif granted is not None:
+        bb.update(ready="read:repository:bitbucket" in granted,
+                  repository_discovery="read:workspace:bitbucket" in granted, scopes=sorted(granted))
+        missing = [x for x in ("read:repository:bitbucket", "read:workspace:bitbucket") if x not in granted]
+        if missing:
+            bb["missing_scopes"] = missing
+            bb["hint"] = ("read:repository is required. Without read:workspace, set BITBUCKET_WORKSPACE (or pass "
+                          "--bb-workspace) so the skill knows which workspace to search.")
+    else:
+        bb.update(ready=False, error=(error or "")[:200], hint=BITBUCKET_SETUP_HINT)
+    return bb
+
+
+def doctor(args, env_file):
+    env = {n: "set" if cfg(n) else "missing" for n in
+           ("ATLASSIAN_URL", "ATLASSIAN_EMAIL", "JIRA_TOKEN", "BITBUCKET_TOKEN", "ATLASSIAN_PROJECT",
+            "BITBUCKET_WORKSPACE", "BITBUCKET_REPOS")}
+    rest, jira = check_jira()
+    report = {"env_file": env_file, "env": env, "jira": jira}
+    if ENV_OVERRIDDEN:
+        report["env_overridden_by_file"] = sorted(set(ENV_OVERRIDDEN))
+    if rest and (args.project or cfg("ATLASSIAN_PROJECT")):
         try:
-            ok, granted, error = bitbucket_client().probe()
-        except JiraError as e:
-            ok, granted, error = False, None, str(e)
-        bb = report["bitbucket"]
-        if granted is None and ok:
-            bb.update(ready=True, repository_discovery=True)
-        elif granted is not None:
-            bb.update(ready="read:repository:bitbucket" in granted,
-                      repository_discovery="read:workspace:bitbucket" in granted, scopes=sorted(granted))
-            missing = [x for x in ("read:repository:bitbucket", "read:workspace:bitbucket") if x not in granted]
-            if missing:
-                bb["missing_scopes"] = missing
-                bb["hint"] = ("read:repository is required. Without read:workspace, set BITBUCKET_WORKSPACE (or pass "
-                              "--bb-workspace) so the skill knows which workspace to search.")
-        else:
-            bb.update(ready=False, error=(error or "")[:200])
+            keys = resolve_projects(args, rest)
+            names = {p["key"]: p["name"] for p in rest.projects()}
+            report["projects"] = {"ready": True, "resolved": [{"key": k, "name": names.get(k)} for k in keys]}
+        except SystemExit as e:
+            report["projects"] = {"ready": False, "error": str(e)}
+    report["bitbucket"] = check_bitbucket()
     print(json.dumps(report, indent=2))
 
 
 def report(args):
-    exe = acli_exe()
-    if not exe:
-        raise SystemExit("acli not found; install it or set ACLI_PATH (run `doctor`)")
     if args.month:
         start, end = month_range(args.month)
     elif args.date_from or args.date_to:
@@ -1245,18 +1316,18 @@ def report(args):
         start, end = last_month()
     if end < start:
         raise SystemExit("--to is before --from")
-    projects = resolve_projects(args)
+    rest = jira_client(args.debug)
+    projects = resolve_projects(args, rest)
     which = [m.strip() for m in args.metrics.split(",")] if args.metrics else list(ALL_METRICS)
     bad = [m for m in which if m not in ALL_METRICS]
     if bad:
         raise SystemExit(f"unknown metric(s) {', '.join(bad)}; choose from {', '.join(ALL_METRICS)}")
 
-    acli, rest = Acli(exe, args.debug), Changelog(args.debug)
     todo, in_prog, review = args.todo_status, args.in_progress_status, args.review_status
     auto_note = None
     if not (todo and in_prog and review):
         try:
-            sug = suggest_statuses(discover_statuses(rest, acli, projects, args.story_type, args.epic_type))
+            sug = suggest_statuses(discover_statuses(rest, projects, args.story_type, args.epic_type))
             todo = todo or sug["todo_status"]
             in_prog = in_prog or sug["in_progress_status"]
             review = review or sug["review_status"]
@@ -1268,8 +1339,8 @@ def report(args):
             review = review or ["In Review"]
             auto_note = f"Status discovery failed ({e}); used defaults 'To Do' / 'In Progress'."
 
-    m = Metrics(acli, rest, projects, args.label, start, end, todo, args.story_type, args.epic_type,
-                in_progress_statuses=in_prog, review_statuses=review)
+    m = Metrics(rest, rest, projects, args.label, start, end, todo, args.story_type, args.epic_type,
+                in_progress_statuses=in_prog, review_statuses=review, late_label=args.late_label)
     if auto_note:
         m.notes.append(auto_note)
     if not projects:
@@ -1317,12 +1388,16 @@ def report(args):
     if raw_path:
         m.notes.append(f"Raw data behind this report: `{os.path.basename(raw_path)}`.")
     meta = {"from": start.isoformat(), "to": end.isoformat(), "projects": projects, "label": args.label,
+            "late_label": args.late_label, "late_labelled": m.late,
             "todo_statuses": m.todo, "in_progress_statuses": m.in_progress, "review_statuses": m.review,
             "generated": datetime.now().astimezone().isoformat(timespec="seconds")}
     if args.format == "json":
         text = json.dumps({"meta": meta, "results": results, "code": code, "bitbucket": bb_result,
                            "notes": m.notes, "jql": m.jql},
                           indent=2, default=str) + "\n"
+    elif args.format == "html":
+        import html_report
+        text = html_report.render(meta, results, m.notes, code, bb_result)
     else:
         text = render_markdown(meta, results, m.jql, m.notes, code, bb_result)
     if args.out:
@@ -1351,11 +1426,9 @@ def bb_repos(args):
 
 
 def statuses(args):
-    exe = acli_exe()
-    if not exe:
-        raise SystemExit("acli not found; install it or set ACLI_PATH (run `doctor`)")
-    projects = resolve_projects(args)
-    found = discover_statuses(Changelog(args.debug), Acli(exe, args.debug), projects, args.story_type, args.epic_type)
+    rest = jira_client(args.debug)
+    projects = resolve_projects(args, rest)
+    found = discover_statuses(rest, projects, args.story_type, args.epic_type)
     print(json.dumps({"projects": projects, **found, "suggested": suggest_statuses(found)}, indent=2))
 
 
@@ -1371,20 +1444,13 @@ def parse_projects(data):
             if isinstance(p, dict) and p.get("key")]
 
 
-def projects_cmd(args):
-    exe = acli_exe()
-    if not exe:
-        raise SystemExit("acli not found; install it or set ACLI_PATH (run `doctor`)")
-    acli = Acli(exe, args.debug)
-    out = acli.run("project", "list", "--paginate", "--json").strip()
-    try:
-        visible = parse_projects(json.loads(out or "[]"))
-    except ValueError:
-        raise JiraError(f"acli project list returned non-JSON output: {out[:300]}")
+def projects_cmd(args, rest=None):
+    rest = rest or jira_client(args.debug)
+    visible = [dict(p) for p in rest.projects()]
     # One search for recent labelled issues; project keys come from the issue key prefix.
     jql = f"labels = {q(args.label)} AND created >= -{args.days}d ORDER BY created DESC"
     used = {}
-    for i in acli.search(jql, "key"):
+    for i in rest.search(jql, "key"):
         key = (i.get("key") or "").rsplit("-", 1)[0]
         if key:
             used[key] = used.get(key, 0) + 1
@@ -1396,20 +1462,47 @@ def projects_cmd(args):
                       "projects": visible}, indent=2))
 
 
-def resolve_projects(args):
-    projects = [p.strip().upper() for v in (args.project or []) for p in v.split(",") if p.strip()]
-    projects = projects or [p.strip() for p in (cfg("ATLASSIAN_PROJECT") or "").split(",") if p.strip()]
-    if not projects and not getattr(args, "all_projects", False):
-        raise SystemExit("no project selected: pass --project KEY (repeatable or comma-separated), "
+def resolve_projects(args, rest=None):
+    """Project keys from --project / ATLASSIAN_PROJECT. Each entry may be a key or a project name; with a Jira
+    client, names are matched (case-insensitive) against the projects the account can see."""
+    wanted = [p.strip() for v in (args.project or []) for p in v.split(",") if p.strip()]
+    wanted = wanted or [p.strip() for p in (cfg("ATLASSIAN_PROJECT") or "").split(",") if p.strip()]
+    if not wanted:
+        if getattr(args, "all_projects", False):
+            return []
+        raise SystemExit("no project selected: pass --project KEY_OR_NAME (repeatable or comma-separated), "
                          "set ATLASSIAN_PROJECT, or pass --all-projects to search the whole site")
-    return projects
+    if rest is None:
+        return list(dict.fromkeys(p.upper() for p in wanted))
+    visible = rest.projects()
+    if not visible:
+        raise SystemExit("this account can't see any Jira project: the email and token may not match (Jira then treats "
+                         "the call as anonymous), or the account lacks Browse Projects. Run `doctor`.")
+    by_key = {p["key"].upper(): p["key"] for p in visible}
+    by_name = {(p["name"] or "").strip().lower(): p["key"] for p in visible}
+    keys, unknown = [], []
+    for w in wanted:
+        k = by_key.get(w.upper()) or by_name.get(w.lower())
+        if k:
+            keys.append(k)
+        else:
+            unknown.append(w)
+    if unknown:
+        def hint(w):
+            near = [f"{p['key']} ({p['name']})" for p in visible
+                    if w.lower() in (p["name"] or "").lower() or w.lower() in p["key"].lower()][:5]
+            return f"'{w}'" + (f" (did you mean {', '.join(near)}?)" if near else "")
+        raise SystemExit("project(s) not found or not visible to this account: " + "; ".join(hint(w) for w in unknown)
+                         + ". Run `projects` to list them.")
+    return list(dict.fromkeys(keys))
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--env-file", help="path to a .env file (default: nearest .env up to the repo root)")
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("doctor")
+    d = sub.add_parser("doctor", help="test the Jira and Bitbucket tokens (and --project, if given)")
+    d.add_argument("--project", action="append", help="project key or name to check access to; repeat or comma-separate")
     b = sub.add_parser("bb-repos", help="list Bitbucket repositories updated since a date (needs BITBUCKET_TOKEN)")
     b.add_argument("--workspace", action="append", help="Bitbucket workspace; default: all the token can see")
     b.add_argument("--since", help="YYYY-MM-DD (default: start of last month)")
@@ -1419,15 +1512,18 @@ def main(argv=None):
     pr.add_argument("--days", type=int, default=180, help="look-back window for the label usage hint (default 180)")
     pr.add_argument("--debug", action="store_true")
     s = sub.add_parser("statuses", help="list workflow statuses and the suggested To Do / In Progress / Review matching")
-    s.add_argument("--project", action="append", help="project key; repeat or comma-separate for several")
+    s.add_argument("--project", action="append", help="project key or name; repeat or comma-separate for several")
     s.add_argument("--all-projects", action="store_true", help="explicitly search the whole site")
     s.add_argument("--story-type", default="Story")
     s.add_argument("--epic-type", default="Epic")
     s.add_argument("--debug", action="store_true")
     r = sub.add_parser("report")
-    r.add_argument("--project", action="append", help="project key; repeat or comma-separate for several (default ATLASSIAN_PROJECT)")
+    r.add_argument("--project", action="append", help="project key or name; repeat or comma-separate for several (default ATLASSIAN_PROJECT)")
     r.add_argument("--all-projects", action="store_true", help="explicitly search the whole site (no project filter)")
     r.add_argument("--label", default="AISDLC", help="label that marks gen-e2 epics and stories (default AISDLC)")
+    r.add_argument("--late-label", choices=LATE_LABEL_POLICIES, default="other",
+                   help="issues given the label only after work started (first In Progress): count them as "
+                        "'other' (default), 'exclude' them from both cohorts, or 'count' them as gen-e2")
     r.add_argument("--month", help="calendar month YYYY-MM (default: last month)")
     r.add_argument("--from", dest="date_from", help="start date YYYY-MM-DD (inclusive)")
     r.add_argument("--to", dest="date_to", help="end date YYYY-MM-DD (inclusive)")
@@ -1451,29 +1547,27 @@ def main(argv=None):
     r.add_argument("--bb-source", choices=("auto", "jira", "scan"), default="auto",
                    help="find commits via Jira's development information or by scanning repositories (default auto)")
     r.add_argument("--stories-dir", default="docs/stories/", help="folder of gen-e2 story files (default docs/stories/)")
-    r.add_argument("--format", choices=("md", "json"), default="md")
+    r.add_argument("--format", choices=("md", "json", "html"), default="md",
+                   help="md (default), json, or html: a self-contained Singtel-themed dashboard with charts")
     r.add_argument("--out", help="write the report to this file instead of stdout")
     r.add_argument("--raw", help="write the raw data behind the report as JSON (default with --out: <out>.raw.json)")
     r.add_argument("--review-file", help="where to write story-file changes awaiting agent review "
                                          "(default with --out: <out>.review.json)")
     r.add_argument("--decisions", help="agent review decisions to apply and reuse "
                                        "(default with --out: gen-e2-review-decisions.json next to the report)")
-    r.add_argument("--debug", action="store_true", help="log acli commands and changelog fetches to stderr")
+    r.add_argument("--debug", action="store_true", help="log REST calls to stderr")
     args = p.parse_args(argv)
     env_file = load_env(args.env_file)
     try:
         if args.cmd == "doctor":
-            doctor(env_file)
+            doctor(args, env_file)
         elif args.cmd == "statuses":
-            fill_from_acli()
             statuses(args)
         elif args.cmd == "projects":
             projects_cmd(args)
         elif args.cmd == "bb-repos":
-            fill_from_acli()
             bb_repos(args)
         else:
-            fill_from_acli()
             report(args)
     except JiraError as e:
         raise SystemExit(f"error: {e}")

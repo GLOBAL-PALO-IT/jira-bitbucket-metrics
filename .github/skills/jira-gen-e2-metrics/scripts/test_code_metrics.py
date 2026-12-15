@@ -7,7 +7,7 @@ from datetime import date, datetime, timezone
 sys.path.insert(0, os.path.dirname(__file__))
 import code_metrics as cm  # noqa: E402
 import gen_e2_metrics as g  # noqa: E402
-from test_gen_e2_metrics import GEN, OTHER, FakeAcli, FakeChangelog, issue, move  # noqa: E402
+from test_gen_e2_metrics import GEN, OTHER, FakeJira, FakeChangelog, issue, move  # noqa: E402
 
 
 def with_id(i, n):
@@ -45,7 +45,7 @@ class CodeMetricsTest(unittest.TestCase):
         s1 = with_id(issue("MKT-1", "2026-10-01T00:00:00Z", done="2026-10-05T00:00:00Z", labels=["AISDLC"]), 1)
         s2 = with_id(issue("MKT-2", "2026-10-01T00:00:00Z", done="2026-10-03T00:00:00Z", labels=["AISDLC"]), 2)
         s3 = with_id(issue("MKT-3", "2026-10-01T00:00:00Z", done="2026-10-11T00:00:00Z"), 3)
-        self.acli = FakeAcli(routes=[
+        self.acli = FakeJira(routes=[
             (("statusCategory = Done", cm.HAS_CODE, GEN), [s1, s2]),
             (("statusCategory = Done", cm.HAS_CODE, OTHER), [s3]),
             (("statusCategory = Done", GEN), [s1, s2]),
@@ -117,7 +117,7 @@ class CodeMetricsTest(unittest.TestCase):
         self.assertIn("**code** (gen-e2, with linked commits)", md)
 
     def test_no_linked_code_adds_note(self):
-        acli = FakeAcli(routes=[], counts=[])
+        acli = FakeJira(routes=[], counts=[])
         m = g.Metrics(acli, FakeChangelog({}), ["MKT"], "AISDLC", date(2026, 10, 1), date(2026, 10, 31),
                       ["To Do"], log=lambda _m: None)
         r = cm.run(m, cm.DevInfo(FakeRest({})))
